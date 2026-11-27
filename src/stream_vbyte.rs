@@ -703,6 +703,29 @@ impl<T: SVBEncodable> Default for StreamVByteBlocks<T> {
     }
 }
 
+/// Asks the CPU to bring the cache line holding `ptr` into all cache levels. A hint: it never
+/// faults, and it does nothing on targets other than x86_64 and aarch64.
+#[inline(always)]
+fn prefetch_read(ptr: *const u8) {
+    #[cfg(target_arch = "x86_64")]
+    // SAFETY: a prefetch is only a hint and never faults, whatever the address.
+    unsafe {
+        use std::arch::x86_64::{_MM_HINT_T0, _mm_prefetch};
+        _mm_prefetch::<_MM_HINT_T0>(ptr.cast());
+    }
+    #[cfg(target_arch = "aarch64")]
+    // SAFETY: as above. `prfm pldl1keep`: prefetch for a load, into L1, normal retention.
+    unsafe {
+        std::arch::asm!(
+            "prfm pldl1keep, [{ptr}]",
+            ptr = in(reg) ptr,
+            options(nostack, readonly, preserves_flags)
+        );
+    }
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    let _ = ptr;
+}
+
 impl<T: SVBEncodable> StreamVByteBlocks<T> {
     /// Creates a new `StreamVByteBlocks` from a flat input slice and a CSR-style
     /// boundary array.
@@ -812,6 +835,24 @@ impl<T: SVBEncodable> StreamVByteBlocks<T> {
         assert!(i < self.num_blocks(), "block index out of bounds");
         let byte_start = self.byte_offsets.select(i).expect("block index in bounds");
         self.stream[byte_start] as usize + 1
+    }
+
+    /// Prefetches the first `bytes` bytes of block `i` (its length byte, control bytes and the
+    /// start of the data), so that a later [`Self::get_block`] finds them in cache. A hint only:
+    /// an out-of-range `i` is ignored.
+    ///
+    /// Locating the block needs a select on the offsets, which reads memory too, so the call pays
+    /// off when issued well before the decode (e.g. for the next node of a graph search).
+    #[inline]
+    pub fn prefetch_block(&self, i: usize, bytes: usize) {
+        let Some(start) = self.byte_offsets.select(i) else {
+            return;
+        };
+        let end = (start + bytes).min(self.stream.len());
+        for offset in (start..end).step_by(64) {
+            // SAFETY: `offset < stream.len()`, so the pointer stays inside the stream.
+            prefetch_read(unsafe { self.stream.as_ptr().add(offset) });
+        }
     }
 
     /// Decodes block `i` into `buffer` and returns its length.
