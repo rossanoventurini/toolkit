@@ -876,6 +876,26 @@ impl<T: SVBEncodable> StreamVByteBlocks<T> {
         block_len
     }
 
+    /// Asks the CPU to start loading block `i` (its length, its control bytes and the start of
+    /// its data: the first [`PREFETCH_BYTES`](Self::PREFETCH_BYTES) bytes), so that a later
+    /// [`get_block(i)`](Self::get_block) finds them in cache. A hint: it changes nothing, and
+    /// does nothing for an `i` out of bounds or off x86-64. Locating the block reads its offset,
+    /// which may itself miss the cache.
+    #[inline]
+    pub fn prefetch_block(&self, i: usize) {
+        let Some(start) = self.byte_offsets.select(i) else {
+            return;
+        };
+        let end = self.stream.len().min(start.saturating_add(Self::PREFETCH_BYTES));
+        if let Some(block) = self.stream.get(start..end) {
+            prefetch_lines(block);
+        }
+    }
+
+    /// Bytes of a block requested by [`prefetch_block`](Self::prefetch_block): two cache lines,
+    /// enough for a block of about 30 neighbour deltas.
+    pub const PREFETCH_BYTES: usize = 128;
+
     /// Returns the number of blocks.
     pub fn num_blocks(&self) -> usize {
         self.byte_offsets.len().saturating_sub(1)
@@ -896,6 +916,24 @@ impl<T: SVBEncodable> StreamVByteBlocks<T> {
     pub fn max_block_len(&self) -> usize {
         self.max_block_len
     }
+}
+
+/// Requests every cache line of `bytes` into all cache levels; nothing off x86-64.
+#[inline]
+fn prefetch_lines(bytes: &[u8]) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        use std::arch::x86_64::{_MM_HINT_T0, _mm_prefetch};
+        let start = bytes.as_ptr() as usize & !63;
+        let end = bytes.as_ptr() as usize + bytes.len();
+        for line in (start..end).step_by(64) {
+            // SAFETY: a prefetch is a hint that never faults, whatever the address; `line`
+            // lies in a cache line that holds bytes of `bytes`.
+            unsafe { _mm_prefetch::<_MM_HINT_T0>(line as *const i8) };
+        }
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = bytes;
 }
 
 #[cfg(test)]
@@ -2408,5 +2446,18 @@ mod tests {
         let blocks = StreamVByteBlocks::new(&data, &[0, 32]);
         let mut buf = vec![0u32; 32];
         blocks.get_block(1, &mut buf); // only block 0 exists
+    }
+
+    #[test]
+    fn prefetch_block_is_a_no_op_for_every_index() {
+        let data: Vec<u32> = (0..100).collect();
+        let blocks = StreamVByteBlocks::new(&data, &[0, 1, 64, 100]);
+        for i in 0..6 {
+            blocks.prefetch_block(i);
+        }
+        StreamVByteBlocks::<u32>::default().prefetch_block(0);
+        let mut buf = vec![0u32; blocks.max_block_len()];
+        let n = blocks.get_block(2, &mut buf);
+        assert_eq!(&buf[..n], &data[64..100]);
     }
 }
